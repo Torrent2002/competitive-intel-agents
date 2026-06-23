@@ -1,0 +1,10 @@
+/* 全局样式。大部分样式交给 Mantine 组件，这里只放最基础的页面级设置。 */
+
+body {
+  margin: 0;
+  font-family: system-ui, 'Segoe UI', Roboto, sans-serif;
+}
+
+#root {
+  min-height: 100vh;
+}
