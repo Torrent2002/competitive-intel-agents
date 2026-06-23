@@ -854,9 +854,55 @@ def _truthy(form: dict[str, list[str]], key: str) -> bool:
 
 
 class WebDashboardHandler(BaseHTTPRequestHandler):
-    """HTTP handler that serves run list and run detail from workspace."""
+    """HTTP handler that serves run list and run detail from workspace.
+
+    Two serving modes:
+
+    - **SPA mode** (preferred): when ``frontend/dist/index.html`` exists,
+      every browser GET that isn't an API call, health probe, or export
+      returns the SPA shell. The React app then drives navigation
+      client-side. Static assets under ``/assets/*`` are served from
+      ``dist/assets/``.
+
+    - **Legacy HTML mode**: if there's no built SPA on disk (e.g. running
+      from a source checkout without ``npm run build`` ever called), we
+      fall back to the original server-rendered HTML routes so existing
+      tests, demos and screenshots keep working.
+
+    This dual mode lets us ship the React frontend in production without
+    breaking ``pytest`` and without forcing every contributor to install
+    Node just to run the backend tests.
+    """
 
     workspace: "LocalWorkspace"
+    # Frontend dist directory. Set lazily on first access so the import
+    # cost is paid once and so tests can monkeypatch the location.
+    _SPA_DIR_CACHE: "Path | None" = None
+
+    @classmethod
+    def _spa_dir(cls) -> "Path | None":
+        """Return the path to ``frontend/dist`` if it exists, else None.
+
+        Resolves relative to the package root: ``src/competitive_intel_agents/..``.
+        In a Docker image we copy the built SPA to ``/app/frontend/dist`` so
+        this resolution still works.
+        """
+        if cls._SPA_DIR_CACHE is not None:
+            return cls._SPA_DIR_CACHE if cls._SPA_DIR_CACHE.exists() else None
+        # Lazy import to keep top-of-file imports lean.
+        from pathlib import Path as _Path
+
+        candidates = [
+            # Source checkout: src/competitive_intel_agents → ../../frontend/dist
+            _Path(__file__).resolve().parents[3] / "frontend" / "dist",
+            # Container layout: /app/frontend/dist
+            _Path("/app/frontend/dist"),
+        ]
+        for cand in candidates:
+            if (cand / "index.html").is_file():
+                cls._SPA_DIR_CACHE = cand
+                return cand
+        return None
 
     def log_message(self, fmt, *args):
         pass  # suppress stderr logging during tests
@@ -881,16 +927,48 @@ class WebDashboardHandler(BaseHTTPRequestHandler):
         if is_api_path(parsed.path):
             handle_api_request(self, "GET", self.workspace)
             return
+        # Export route is real backend functionality that the SPA also
+        # uses, so it has to win over the SPA fallback.
+        if parsed.path.startswith("/runs/") and parsed.path.endswith("/export"):
+            run_id = unquote(parsed.path[len("/runs/"):-len("/export")].strip("/"))
+            query = parse_qs(parsed.query)
+            fmt = _first(query, "format") or "markdown"
+            self._respond_export(run_id, fmt)
+            return
+
+        # If a built SPA is on disk, the rest of the GET surface belongs
+        # to the SPA: serve /assets/* as static files and history-fallback
+        # everything else to index.html so client-side routes (e.g.
+        # /runs/abc, /new) work on hard refresh.
+        spa_dir = self._spa_dir()
+        if spa_dir is not None:
+            if self._serve_spa(spa_dir, parsed.path):
+                return
+            # /assets/* is a static-asset namespace: misses should 404
+            # rather than masquerade as SPA shells, both for correctness
+            # and to make traversal attempts visible in logs.
+            if parsed.path.startswith("/assets/"):
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b"asset not found")
+                return
+            # Fell through: not a static asset and not a known route → SPA
+            # shell so React Router can decide. The shell handler renders
+            # 404 in-app if the route is unknown.
+            self._serve_spa_index(spa_dir)
+            return
+
+        # ---- Legacy server-rendered HTML mode (no SPA on disk) ----
+        self._do_get_legacy_html(parsed)
+
+    def _do_get_legacy_html(self, parsed) -> None:
+        """Original server-rendered HTML behaviour, kept for source-checkout
+        development and existing tests when ``frontend/dist`` isn't built."""
         if parsed.path == "/":
             html = render_run_list(self.workspace)
             self._respond_html(200, html)
         elif parsed.path == "/workflow":
             self._respond_html(200, render_workflow_map())
-        elif parsed.path.startswith("/runs/") and parsed.path.endswith("/export"):
-            run_id = unquote(parsed.path[len("/runs/"):-len("/export")].strip("/"))
-            query = parse_qs(parsed.query)
-            fmt = _first(query, "format") or "markdown"
-            self._respond_export(run_id, fmt)
         elif parsed.path.startswith("/runs/"):
             run_id = unquote(parsed.path[len("/runs/"):])
             html = render_run_detail(self.workspace, run_id)
@@ -978,6 +1056,94 @@ class WebDashboardHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    # ----- SPA static serving -----
+
+    # Map common file extensions to MIME types. Vite emits .js/.css/.svg
+    # and a handful of font/image types under /assets/. Anything not in
+    # this map falls through to application/octet-stream which is safe
+    # but not pleasant — extend if a new asset type shows up.
+    _STATIC_MIME = {
+        ".html": "text/html; charset=utf-8",
+        ".js": "application/javascript; charset=utf-8",
+        ".mjs": "application/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".json": "application/json; charset=utf-8",
+        ".map": "application/json; charset=utf-8",
+        ".svg": "image/svg+xml",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".gif": "image/gif",
+        ".ico": "image/x-icon",
+        ".woff": "font/woff",
+        ".woff2": "font/woff2",
+        ".ttf": "font/ttf",
+        ".txt": "text/plain; charset=utf-8",
+    }
+
+    def _serve_spa(self, spa_dir, url_path: str) -> bool:
+        """Try to serve *url_path* as a static file under *spa_dir*.
+
+        Returns True if a file was served (or 304 issued); False if no
+        matching file exists and the caller should fall back to the SPA
+        shell.
+
+        Paths are constrained inside *spa_dir* so a hostile ``..`` cannot
+        escape; an unresolvable path returns False (treated as 'no such
+        file', not a hard 4xx) so it folds into the history-fallback path.
+        """
+        from pathlib import Path as _Path
+
+        if url_path == "/" or not url_path:
+            return False  # let the index.html path handle the shell
+
+        # Strip leading slash, normalise, and resolve under spa_dir.
+        # Reject anything that resolves outside spa_dir.
+        candidate = (spa_dir / url_path.lstrip("/")).resolve()
+        try:
+            candidate.relative_to(spa_dir.resolve())
+        except ValueError:
+            return False
+        if not candidate.is_file():
+            return False
+
+        ext = candidate.suffix.lower()
+        mime = self._STATIC_MIME.get(ext, "application/octet-stream")
+        body = candidate.read_bytes()
+
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        # Vite emits hashed filenames under /assets/, so those are safe
+        # to cache aggressively. The top-level index.html / favicon.svg
+        # should NOT be cached aggressively or users get stuck on old
+        # bundles.
+        if url_path.startswith("/assets/"):
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        else:
+            self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
+        return True
+
+    def _serve_spa_index(self, spa_dir) -> None:
+        """Serve the SPA shell (index.html) for unmatched routes.
+
+        This is the history-fallback: React Router needs to see /runs/X
+        even on a hard refresh, but only the SPA shell knows how to
+        render it. So we return the shell and let the client take over.
+        """
+        index = spa_dir / "index.html"
+        body = index.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        # Never cache the shell — it bootstraps whatever the latest
+        # hashed JS bundles are. Caching it locks users on old builds.
+        self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(body)
 
