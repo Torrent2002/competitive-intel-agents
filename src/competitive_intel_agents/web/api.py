@@ -220,6 +220,9 @@ def _handle_run_subroute(
         if sub == "claims":
             _write_claims(handler, workspace, run_id)
             return
+        if sub == "events":
+            _write_events(handler, workspace, run_id)
+            return
     raise _ApiError(404, "not_found", f"unknown run sub-route: {'/'.join(rest)}")
 
 
@@ -325,6 +328,40 @@ def _write_claims(
             for c in claims
         ],
         "total": len(claims),
+    }
+    _write_json(handler, 200, {"data": payload, "error": None})
+
+
+def _write_events(
+    handler: BaseHTTPRequestHandler,
+    workspace: "LocalWorkspace",
+    run_id: str,
+) -> None:
+    """Expose journal events to the React frontend so it can derive
+    per-agent status and render the workflow map without scraping HTML.
+
+    Events are returned in their original append order — the order is the
+    workflow's source of truth (who acted when, with what decision)."""
+    if workspace.get_run_result(run_id) is None:
+        raise _ApiError(404, "not_found", f"run not found: {run_id}")
+
+    events = workspace.journal.list_run_events(run_id)
+    payload = {
+        "items": [
+            {
+                "id": e.id,
+                "agent": e.agent,
+                "round": e.round,
+                "decision": e.decision,
+                "tool_calls": [tc.to_dict() for tc in e.tool_calls],
+                "output_artifact_ids": list(e.output_artifact_ids),
+                "signals": list(e.signals),
+                "review_feedback": [fb.to_dict() for fb in e.review_feedback],
+                "timestamp": e.timestamp,
+            }
+            for e in events
+        ],
+        "total": len(events),
     }
     _write_json(handler, 200, {"data": payload, "error": None})
 
