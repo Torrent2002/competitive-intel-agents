@@ -52,3 +52,36 @@ jobs:
           # them ever start passing, pytest exits non-zero and the
           # owner is forced to remove the entry from the list.
           pytest tests/unit -q
+
+  frontend:
+    name: frontend build (node 20)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Skip when there are no frontend changes to keep PRs fast. The
+    # ``paths`` filter on workflow_dispatch / push isn't trivial to
+    # combine with the existing on: triggers, so we run it on every PR
+    # for now — the whole job is <2 minutes which is fine.
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install (npm ci)
+        # ``ci`` is the strict, reproducible variant: it refuses to
+        # update package-lock.json and errors if it's out of sync.
+        run: npm ci --no-audit --no-fund
+
+      - name: Type-check + build
+        # ``npm run build`` already runs ``tsc -b && vite build``, so
+        # this single command does both type-check and production build.
+        # If TS errors or build fails, CI fails — which is the point.
+        run: npm run build

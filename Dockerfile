@@ -2,10 +2,17 @@
 #
 # Multi-stage build for competitive-intel-agents.
 #
-# Stage 1 ("builder") installs the project into an isolated prefix so the
-# runtime image only carries the resolved site-packages, not the build
-# toolchain or pip caches. Stage 2 ("runner") copies that prefix on top
-# of a minimal slim image and runs as an unprivileged user.
+# Stage 1 ("frontend-builder") builds the React SPA with Node. The
+# output `frontend/dist` is copied into the runtime image and served by
+# the Python backend on the same port as /api/*, so the whole product
+# ships as one container.
+#
+# Stage 2 ("builder") installs the Python package into an isolated
+# prefix so the runtime image only carries the resolved site-packages,
+# not the build toolchain or pip caches.
+#
+# Stage 3 ("runner") copies both the python prefix and the SPA dist on
+# top of a minimal slim image and runs as an unprivileged user.
 #
 # Why python:3.12-slim:
 #   - pyproject declares requires-python >= 3.12
@@ -13,6 +20,26 @@
 #     glibc those wheels target, so no compiler is needed at install
 #   - alpine would force a musl rebuild of curl_cffi (no wheel) which
 #     blows up the image size and CI time
+#
+# Why node:20-alpine for the frontend stage:
+#   - Node 20 LTS, vite 8 + React 19 work out-of-the-box
+#   - alpine here is fine: we run npm install + tsc + vite build, all of
+#     which are pure-JS; no native deps that would need glibc.
+
+
+FROM node:20-alpine AS frontend-builder
+
+WORKDIR /frontend
+
+# Install deps separately so node_modules layer is cached as long as
+# package*.json doesn't change. This is the slowest step of the build.
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+# Copy the rest of the frontend sources and produce `dist/`.
+COPY frontend/ ./
+RUN npm run build
+
 
 FROM python:3.12-slim AS builder
 
@@ -39,6 +66,11 @@ RUN useradd --create-home --shell /bin/bash --uid 1000 appuser
 # Bring in the resolved python install (site-packages + the
 # ``competitive-intel`` console script) from the builder stage.
 COPY --from=builder /install /usr/local
+
+# Bring in the built SPA. The backend looks for /app/frontend/dist
+# specifically (see web/__init__.py _spa_dir candidates), so this path
+# is part of the contract — don't move it without updating that.
+COPY --from=frontend-builder /frontend/dist /app/frontend/dist
 
 # /data is where the workspace (artifacts.sqlite, journal.sqlite,
 # runs.json) lives. docker-compose mounts a host volume here.
