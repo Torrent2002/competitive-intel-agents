@@ -813,7 +813,12 @@ def _make_web_orchestrator(
         artifacts=workspace.artifacts,
         journal=workspace.journal,
         agent_profiles=load_agent_profiles(),
-        harness=RuntimeHarness(workspace.journal, tools, InMemoryCheckpointStore()),
+        harness=RuntimeHarness(
+            workspace.journal,
+            tools,
+            InMemoryCheckpointStore(),
+            artifacts=workspace.artifacts,
+        ),
         model_runtime=model_runtime,
         enable_rework=True,
         run_id_factory=(lambda: run_id) if run_id else None,
