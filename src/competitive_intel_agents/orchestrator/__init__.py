@@ -68,7 +68,11 @@ class Orchestrator:
     ) -> None:
         self.artifacts = artifacts or InMemoryArtifactStore()
         self.journal = journal or InMemoryJournalStore()
-        self._harness = harness or self._default_harness(self.journal)
+        # Wire the artifact store through to the default harness so the
+        # HallucinationTripwire hook can resolve source_ids / claim_ids
+        # against live state. Custom harnesses passed in by tests
+        # already have their own wiring decisions, so we don't override.
+        self._harness = harness or self._default_harness(self.journal, self.artifacts)
         self._agent_profiles = agent_profiles or load_agent_profiles()
         self._run_id_factory = run_id_factory or _default_run_id
         self._enable_rework = enable_rework
@@ -460,11 +464,15 @@ class Orchestrator:
         return [entity for entity in required if entity not in covered]
 
     @staticmethod
-    def _default_harness(journal: JournalStore) -> RuntimeHarness:
+    def _default_harness(
+        journal: JournalStore, artifacts: ArtifactStore
+    ) -> RuntimeHarness:
         tools = ToolRuntime()
         tools.register(FakeWebSearch())
         tools.register(FakeWebFetch())
-        return RuntimeHarness(journal, tools, InMemoryCheckpointStore())
+        return RuntimeHarness(
+            journal, tools, InMemoryCheckpointStore(), artifacts=artifacts
+        )
 
 
 def load_agent_profiles(path: str | Path | None = None) -> dict[str, AgentProfile]:

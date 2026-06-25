@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from competitive_intel_agents.artifacts import InMemoryArtifactStore
+from competitive_intel_agents.artifacts import ArtifactStore, InMemoryArtifactStore
 from competitive_intel_agents.dashboard import (
     build_dashboard_snapshot,
     render_dashboard,
@@ -291,7 +291,7 @@ def _make_orchestrator(
             artifacts=artifacts,
             journal=journal,
             agent_profiles=load_agent_profiles(config_path),
-            harness=_real_web_harness(journal, workspace),
+            harness=_real_web_harness(journal, workspace, artifacts),
             model_runtime=model_runtime,
             enable_rework=True,
         )
@@ -317,7 +317,11 @@ def _make_model_runtime() -> ModelRuntime:
     return ModelRuntime(provider=provider)
 
 
-def _real_web_harness(journal: JournalStore, workspace: LocalWorkspace | None):
+def _real_web_harness(
+    journal: JournalStore,
+    workspace: LocalWorkspace | None,
+    artifacts: ArtifactStore,
+):
     tools = ToolRuntime()
     tools.register(WebSearchTool(FallbackSearch([DuckDuckGoSearch(timeout=8), BingSearch()])))
     content_root = (workspace.path if workspace is not None else Path(".competitive-intel")) / "content"
@@ -334,7 +338,9 @@ def _real_web_harness(journal: JournalStore, workspace: LocalWorkspace | None):
         )
     else:
         tools.register(fetch_tool)
-    return RuntimeHarness(journal, tools, InMemoryCheckpointStore())
+    return RuntimeHarness(
+        journal, tools, InMemoryCheckpointStore(), artifacts=artifacts
+    )
 
 
 def _write_report(output_path: Path, orchestrator: Orchestrator, run_id: str) -> None:
