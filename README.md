@@ -1,8 +1,8 @@
 # Competitive Intel Agents
 
-Evidence-first competitive intelligence workflow — **auditable, source-backed, role-bounded, and replayable by design**.
+Evidence-first competitive intelligence workflow — **auditable, source-backed, role-bounded, and event-sourced by design**.
 
-> This project is not trying to prove that four agents are magically smarter than one agent. A single agent can search, analyze, and write a report. The point here is different: turn competitive analysis into a controlled production workflow where every claim has evidence, every intermediate artifact is inspectable, every rejection can trigger bounded rework, and every run can be replayed.
+> This project is not trying to prove that four agents are magically smarter than one agent. A single agent can search, analyze, and write a report. The point here is different: turn competitive analysis into a controlled production workflow where every claim has evidence, every intermediate artifact is inspectable, every rejection can trigger bounded rework, and every run is recorded as an append-only event journal you can audit and project.
 
 ## Design Philosophy (Why This Is Not Just Another Multi-Agent Demo)
 
@@ -12,7 +12,7 @@ Evidence-first competitive intelligence workflow — **auditable, source-backed,
 | Trust the final prose | **Evidence-first artifacts**: final report claims must trace to `source_ids` |
 | Ask the same agent to review itself | **Independent reviewer feedback** routed back to the responsible stage |
 | Rerun the whole prompt when something is wrong | **Bounded rework**: replace only the stale artifact and rerun downstream stages |
-| Keep ad hoc logs | **Replayable journal**: every round has decision, tool calls, signals, and artifact ids |
+| Keep ad hoc logs | **Event-sourced journal**: every round has decision, tool calls, signals, and artifact ids |
 | Compare exact generated text | **Golden replay metrics**: source coverage, schema completeness, rejections, rounds, tool calls |
 
 These design choices come from real-world Agent Infra experience (Astra engine open-source contributions), ported here as a standalone system.
@@ -147,38 +147,39 @@ Agent Execution
 | **Circuit Breaker** | Any agent repeating identical tool calls 3+ rounds → abort with diagnostics |
 | **Checkpoint Recovery** | Agent crashed mid-analysis → resume from last checkpoint, not from scratch |
 
-### Initial Harness Scope
+### Harness Architecture
 
-The first implementation keeps the harness intentionally small. The goal is to make every agent round observable and controllable before adding heavier recovery or verification logic.
+The harness separates **mechanism** (the round loop) from **policy** (the
+reliability checks). `RuntimeHarness.run_round` only sequences a round; each
+policy plugs in via a small `RoundHook` protocol (`before_round` / `after_round`)
+and returns signals and/or a forced decision. Adding a new policy means
+implementing a hook, not editing the core loop.
 
-**RuntimeHarness v0 responsibilities:**
+**Per-round flow:**
 
-1. Wrap every agent round with `pre_round` and `post_round` hooks.
-2. Enforce per-agent round budgets from `agent_profiles.yaml`.
-3. Append one journal event per round.
-4. Track tool calls and trip a circuit breaker on repeated identical calls.
-5. Save a lightweight checkpoint after each successful round.
-6. Pass tool results into the next round through agent memory.
-7. Return a simple decision: `continue`, `stop`, `retry`, `rework`, or `abort`.
+1. Run `before_round` hooks, then the agent's round, then execute its tool calls.
+2. Run `after_round` hooks — each returns extra signals and/or a forced decision.
+3. `_decide` reduces all signals to one decision: `continue` / `stop` / `retry` /
+   `rework` / `abort` (a hard `abort`/`rework` forced by a hook wins).
+4. Append one journal event; save a checkpoint (round + signals + memory snapshot).
 
-Minimal round event:
+**Built-in hooks** (each its own module under `harness/`):
 
-```json
-{
-  "run_id": "run_20260603_001",
-  "agent": "collector",
-  "round": 2,
-  "tool_calls": [
-    {"name": "web_fetch", "args": {"url": "https://example.com/report"}}
-  ],
-  "output_artifact_ids": ["source_003"],
-  "signals": ["progress"],
-  "decision": "continue",
-  "timestamp": "2026-06-03T14:22:01Z"
-}
-```
+- `CircuitBreaker` — aborts once an identical tool signature repeats `N` times,
+  keyed per `(run_id, agent, tool, signature)` so concurrent runs stay isolated.
+- `StallDetector` — flags read-only rounds (no completion, no tool calls, no
+  artifacts, no rework request); `RetryBudget` then decides retry-vs-abort.
+- `HallucinationTripwire` — structural check: a claim/report citing a
+  `source_id`/`claim_id` that does not resolve forces an immediate abort. Zero
+  cost (pure dict lookups), runs the moment an artifact lands.
+- `CheckpointRecovery` — snapshots round state (including the previous round's
+  tool results) so a crashed agent resumes from its last checkpoint, not from
+  scratch.
 
-In v0, the hallucination tripwire is conservative: it only checks claims that already declare source references. Deeper claim extraction and semantic verification can come later, after the journal and artifact contracts are stable.
+Structural hallucination (dangling references) is caught here at zero cost; the
+**semantic** check — does the source text actually support the claim — runs at
+review time (`reviewer._verify_claim_support`) and writes an `accuracy` verdict
+(`supported` / `partial` / `unsupported`) back onto a new claim version.
 
 ---
 
@@ -212,7 +213,11 @@ Report claim: "Competitor X has 35% market share in APAC"
 }
 ```
 
-In Phase 1, every factual claim must carry source ids. In later phases, each source id is expanded into a full `causal_chain` back through the journal events that created it. No final factual claim should be emitted without source references.
+Every factual claim carries source ids, and `provenance.build_provenance_graph`
+expands them into a full causal graph (`report → claim → source(url) → producing
+event`) rebuilt from the journal and artifact stores. The graph renders as a
+report appendix via `render_provenance_appendix`. No final factual claim is
+emitted without source references.
 
 ---
 
@@ -251,7 +256,7 @@ tests/golden/
 
 ## Observability
 
-Per-run dashboard (terminal or basic web):
+Per-run dashboard, available both as a terminal snapshot and the React web console:
 
 ```
 ┌─────────────────────────────────────────────────────┐
@@ -270,13 +275,83 @@ Per-run dashboard (terminal or basic web):
 
 ---
 
+## REST API
+
+A stdlib-only JSON API lives under `/api/`, served by the same `http.server`
+process as the dashboard. Optional Bearer auth is enabled by setting
+`CIA_API_TOKEN` (unset = open for local use); the token is compared in constant
+time and the API fails closed on a misconfigured empty token.
+
+| Method | Path | Description |
+|---|---|---|
+| POST | `/api/runs` | Create a run (`202` async for real runs, `201` sync for fake) |
+| GET | `/api/runs` | Paginated run list (`limit` / `offset`, newest first) |
+| GET | `/api/runs/{id}` | Run detail (status, report_id, feedback, caveats) |
+| GET | `/api/runs/{id}/report` | Report JSON, or markdown via `Accept: text/markdown` |
+| GET | `/api/runs/{id}/sources` | Collected sources |
+| GET | `/api/runs/{id}/claims` | Analyst claims with cross-check `accuracy` |
+| GET | `/api/runs/{id}/events` | Journal events (feeds the workflow map) |
+
+Every response uses a stable envelope — `{"data": ..., "error": null}` on success,
+`{"data": null, "error": {"code": ..., "message": ...}}` on failure — with a
+machine-branchable `code` (`not_found`, `unauthorized`, `bad_request`, ...).
+
+```bash
+curl -H "Authorization: Bearer $CIA_API_TOKEN" \
+  http://localhost:8080/api/runs/run_xxx/events
+```
+
+---
+
+## Frontend (React + Mantine SPA)
+
+A single-page console built with React 19 + TypeScript + Vite + Mantine, served
+as static assets by the Python backend (no separate web server in production).
+
+- **State**: React Query for server state (cache + polling), Zustand for the API token.
+- **Routes**: Runs list (`/`), New run (`/new`), Run detail (`/runs/:id`).
+- **Run detail tabs**: Workflow map · Sources · Claims · Report · Feedback · Raw JSON
+  — the agent workflow is shown first so collaboration state is visible before raw artifacts.
+
+```bash
+cd frontend
+npm install
+npm run dev        # local dev server
+npm run build      # tsc -b && vite build → frontend/dist (bundled into the Docker image)
+```
+
+---
+
+## Deployment
+
+The server is stdlib `http.server` (`ThreadingHTTPServer`) — no Flask/FastAPI —
+and ships with production-friendly operational behavior:
+
+- **Health probes**: `/health` (liveness, no I/O) and `/ready` (readiness, verifies the workspace).
+- **Graceful shutdown**: SIGTERM/SIGINT drain the server and release the port cleanly.
+- **Structured logs**: `CIA_LOG_FORMAT=json` emits one JSON object per line with `run_id` / `agent` / `round` context.
+
+```bash
+# Multi-stage Docker build: SPA (node) + Python runtime in one image
+docker compose up --build
+# → http://localhost:8080  (dashboard + /api + bundled SPA)
+```
+
+CI (`.github/workflows/ci.yaml`) runs the Python unit suite (`pytest`) and the
+frontend type-check + build (`tsc -b && vite build`) on every PR and push to `main`.
+
+---
+
 ## Tech Stack
 
-- **Runtime**: Python 3.12+ (agent loop, orchestration, reliability harness)
-- **LLM**: Anthropic Claude (primary), OpenAI compatible (fallback)
-- **Storage**: SQLite (local) / PostgreSQL (production)
-- **Frontend**: Terminal dashboard (rich/textual) + optional Web UI
-- **Testing**: pytest + golden case replay harness
+- **Runtime**: Python 3.12+, standard library only for the server (no web framework)
+- **LLM**: Anthropic Messages API (primary) / OpenAI-compatible (fallback), with a deterministic fake provider for tests
+- **Storage**: SQLite + in-memory stores (artifacts, journal, checkpoints, workspace)
+- **API**: stdlib `http.server` JSON REST under `/api/`, optional Bearer auth
+- **Frontend**: React 19 + TypeScript + Vite + Mantine SPA (React Query + Zustand)
+- **Observability**: structured JSON logging with run_id/agent/round context; `/health` + `/ready` probes
+- **Delivery**: multi-stage Docker image (SPA bundled into the Python runtime), docker-compose, GitHub Actions CI
+- **Testing**: pytest unit suite + golden case replay harness
 
 ---
 
@@ -291,28 +366,35 @@ competitive-intel-agents/
 │   ├── dashboard/        # Terminal dashboard snapshot
 │   ├── export/           # Report export (markdown, JSON, HTML)
 │   ├── golden/           # Golden replay runner and metrics
-│   ├── harness/          # RuntimeHarness, checkpoint, stall detection
-│   ├── journal/          # Journal store (in-memory and SQLite)
+│   ├── harness/          # Hook-based reliability harness (circuit breaker, stall detector, tripwire, checkpoint, retry budget)
+│   ├── journal/          # Append-only event journal (in-memory and SQLite)
+│   ├── memory/           # Per-agent conversation history (multi-turn LLM memory)
 │   ├── orchestrator/     # Pipeline orchestrator and agent DAG
-│   ├── prompts/          # Structured agent prompts
+│   ├── prompts/          # Structured agent prompts and output validators
 │   ├── provenance/       # Causal provenance graph
-│   ├── rework/           # Bounded rework loop
-│   ├── runtime/          # Model/tool runtime, web tools, content store
-│   ├── web/              # Web dashboard (stdlib http.server)
+│   ├── rework/           # Bounded, targeted rework loop
+│   ├── runtime/          # Model/tool runtime, web tools, content store, rate limiter
+│   ├── web/              # stdlib http.server dashboard + JSON REST API (web/api.py)
 │   ├── workspace/        # Persistent local workspace
+│   ├── logging.py        # Structured JSON/text logging
 │   └── models.py         # Shared data contracts
+├── frontend/             # React 19 + TypeScript + Vite + Mantine SPA
+│   └── src/{api,routes,components,store}/
 ├── tests/
 │   ├── golden/           # 5 golden cases for CI regression
 │   ├── fixtures/         # Fake requests
-│   └── unit/             # 25+ unit test files
+│   └── unit/             # Unit tests (incl. harness/)
 ├── docs/
-│   ├── learn/            # Chinese learning docs (00-30)
-│   ├── modules/          # Module specs (01-30)
+│   ├── learn/            # Chinese learning docs (00-39)
+│   ├── modules/          # Module specs
+│   ├── frontend/         # Frontend learning docs
+│   ├── interview/        # Interview prep docs
 │   └── troubleshooting.md
-├── scripts/
-│   └── demo.sh           # End-to-end demo
-├── config/
-│   └── agent_profiles.yaml
+├── Dockerfile            # Multi-stage: build SPA (node) → install (python) → runner
+├── docker-compose.yaml
+├── .github/workflows/ci.yaml
+├── scripts/demo.sh
+├── config/agent_profiles.yaml
 └── README.md
 ```
 
@@ -451,6 +533,9 @@ bash scripts/demo.sh
 competitive-intel run --input tests/fixtures/request.json --show-dashboard
 competitive-intel chat
 competitive-intel web --port 8080
+
+# Or run the whole stack (API + bundled SPA) in Docker
+docker compose up --build   # → http://localhost:8080
 ```
 
 See [troubleshooting](docs/troubleshooting.md) for common issues.
@@ -459,7 +544,7 @@ See [troubleshooting](docs/troubleshooting.md) for common issues.
 
 ## Project Status
 
-**V1 (current)**: Full pipeline with role-bounded agents, CLI suite (run/chat/dashboard/export/web/golden), persistence, provenance, golden replay CI, web dashboard, full source content persistence, structured agent prompts, and reviewer-guided targeted rework.
+**V1 (current)**: Full role-bounded pipeline with — hook-based reliability harness (circuit breaker, stall detection, structural hallucination tripwire, checkpoint recovery); evidence chain with semantic claim↔source cross-check (`accuracy` verdicts); bounded, targeted rework; event-sourced journal + causal provenance graph; CLI suite (run/chat/dashboard/export/web/golden/runs) and persistent workspace; stdlib JSON REST API with optional Bearer auth, `/health` + `/ready` probes, and SIGTERM graceful shutdown; React 19 + Mantine SPA console; structured JSON logging with run_id context; multi-stage Docker image + docker-compose + GitHub Actions CI; plus per-agent model config, agent conversation memory, global wall-clock timeout, per-engine rate limiting, and an `approved_with_caveats` soft-terminal state.
 
 **Phase 1**: Role-bounded artifact pipeline — source collection, sourced claims, structured draft, reviewer gate, round journaling, budget checks, repeated-tool circuit breaker.
 
